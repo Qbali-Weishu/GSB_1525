@@ -1,5 +1,6 @@
 import re
 import hashlib
+import pandas as pd
 from typing import Dict, Tuple, Optional, List, Any, Set
 from dataclasses import dataclass, field
 from collections import defaultdict
@@ -62,7 +63,7 @@ class Desensitizer:
             return True
         if isinstance(value, str):
             return value.strip() == ''
-        if pd.isna(value) if 'pd' in dir() else False:
+        if pd.isna(value):
             return True
         return False
 
@@ -290,7 +291,7 @@ class Desensitizer:
                         return prefix, suffix
         
         stop_patterns = [
-            r'^(.*?(?:路|街|巷|号|楼|室|园|村|镇|乡|道))',
+            r'^(.*?(?:街道|乡镇|路|街|巷|号|楼|室|园|村|镇|乡))',
         ]
         for pattern in stop_patterns:
             match = re.match(pattern, address)

@@ -96,7 +96,7 @@ class TestDesensitizerRules:
             ('江苏省苏州市工业园区星湖街188号', '江苏省苏州市工业园区***'),
             ('浙江省杭州市西湖区文三路90号', '浙江省杭州市西湖区***'),
             ('成都高新区天府大道1700号', '成都高新区***'),
-            ('某某街道123号', '某某街***'),
+            ('某某街道123号', '某某街道***'),
             ('', ''),
             (None, ''),
         ]
@@ -545,6 +545,61 @@ class TestBoundaryCases:
         for phone, expected in cases:
             result = Desensitizer.desensitize_phone(phone)
             assert result == expected, f"电话分隔符处理失败: {phone} -> {result} (期望: {expected})"
+
+
+class TestConflictHandling:
+    """冲突处理测试"""
+
+    def test_name_conflict_detection(self):
+        """测试姓名冲突检测"""
+        mapper = MappingManager()
+        
+        mapper.add_mapping(FieldMapping('张三', '张*', 'name'))
+        mapper.add_mapping(FieldMapping('张四', '张*', 'name'))
+        
+        assert mapper.has_conflicts() == True
+        assert len(mapper.get_conflicts()) == 1
+        
+        all_originals = mapper.get_all_original_values('张*', 'name')
+        assert '张三' in all_originals
+        assert '张四' in all_originals
+
+    def test_name_conflict_restore(self):
+        """测试姓名冲突还原"""
+        mapper = MappingManager()
+        
+        mapper.add_mapping(FieldMapping('张三', '张*', 'name'))
+        mapper.add_mapping(FieldMapping('张四', '张*', 'name'))
+        
+        original = mapper.get_original_value('张*', 'name')
+        assert original in ['张三', '张四']
+        
+        all_originals = mapper.get_all_original_values('张*', 'name')
+        assert len(all_originals) == 2
+
+    def test_no_conflict(self):
+        """测试无冲突情况"""
+        mapper = MappingManager()
+        
+        mapper.add_mapping(FieldMapping('张三', '张*', 'name'))
+        mapper.add_mapping(FieldMapping('李四', '李*', 'name'))
+        
+        assert mapper.has_conflicts() == False
+        assert len(mapper.get_conflicts()) == 0
+
+    def test_same_value_different_field_type(self):
+        """测试相同值不同字段类型不冲突"""
+        mapper = MappingManager()
+        
+        mapper.add_mapping(FieldMapping('张三', '张*', 'name'))
+        mapper.add_mapping(FieldMapping('张三', '张*', 'address'))
+        
+        assert mapper.has_conflicts() == False
+        
+        original_name = mapper.get_original_value('张*', 'name')
+        original_address = mapper.get_original_value('张*', 'address')
+        assert original_name == '张三'
+        assert original_address == '张三'
 
 
 def run_all_tests():

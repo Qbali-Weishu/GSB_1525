@@ -24,11 +24,13 @@ class MappingManager:
 
     def __init__(self):
         self._global_mappings: Dict[str, FieldMapping] = {}
+        self._reverse_index: Dict[str, List[str]] = defaultdict(list)
         self._file_info: Dict[str, Dict] = {}
         self._column_mappings: Dict[str, Dict[str, str]] = {}
         self._created_at = datetime.now().isoformat()
         self._errors: List[Dict] = []
         self._warnings: List[Dict] = []
+        self._conflicts: Dict[str, List[str]] = {}
 
     def register_file(
         self,
@@ -57,13 +59,30 @@ class MappingManager:
 
     def add_mapping(self, mapping: FieldMapping) -> None:
         """
-        添加字段映射（自动去重）
+        添加字段映射（自动去重，检测冲突）
         
         Args:
             mapping: FieldMapping对象
         """
         if mapping.hash_key not in self._global_mappings:
             self._global_mappings[mapping.hash_key] = mapping
+            
+            reverse_key = f"{mapping.desensitized}|{mapping.field_type}"
+            if reverse_key in self._reverse_index:
+                if mapping.original not in self._reverse_index[reverse_key]:
+                    self._reverse_index[reverse_key].append(mapping.original)
+                    if len(self._reverse_index[reverse_key]) > 1:
+                        self._conflicts[reverse_key] = self._reverse_index[reverse_key].copy()
+                        self._add_warning(
+                            f"检测到冲突：多个原始值脱敏后相同",
+                            {
+                                'desensitized': mapping.desensitized,
+                                'field_type': mapping.field_type,
+                                'originals': self._reverse_index[reverse_key]
+                            }
+                        )
+            else:
+                self._reverse_index[reverse_key] = [mapping.original]
 
     def add_mappings_batch(self, mappings: List[FieldMapping]) -> None:
         """
@@ -73,8 +92,8 @@ class MappingManager:
             mappings: FieldMapping对象列表
         """
         for mapping in mappings:
-            if mapping and mapping.hash_key not in self._global_mappings:
-                self._global_mappings[mapping.hash_key] = mapping
+            if mapping:
+                self.add_mapping(mapping)
 
     def get_original_value(
         self,
@@ -92,21 +111,65 @@ class MappingManager:
         Returns:
             原始值，如果找不到返回None
         """
+        if field_type:
+            reverse_key = f"{desensitized_value}|{field_type}"
+            if reverse_key in self._reverse_index:
+                originals = self._reverse_index[reverse_key]
+                if len(originals) > 1:
+                    self._add_warning(
+                        f"发现多个原始值对应同一个脱敏值: {desensitized_value}",
+                        {'candidates': originals, 'field_type': field_type}
+                    )
+                return originals[0]
+            return None
+        
         candidates = []
-        for mapping in self._global_mappings.values():
-            if mapping.desensitized == desensitized_value:
-                if field_type is None or mapping.field_type == field_type:
-                    candidates.append(mapping)
+        for key, originals in self._reverse_index.items():
+            if key.startswith(f"{desensitized_value}|"):
+                candidates.extend(originals)
         
         if len(candidates) == 0:
             return None
         elif len(candidates) > 1:
             self._add_warning(
                 f"发现多个原始值对应同一个脱敏值: {desensitized_value}",
-                {'candidates': [m.original for m in candidates]}
+                {'candidates': candidates}
             )
         
-        return candidates[0].original
+        return candidates[0]
+
+    def get_all_original_values(
+        self,
+        desensitized_value: str,
+        field_type: Optional[str] = None
+    ) -> List[str]:
+        """
+        获取所有匹配的原始值（用于处理冲突）
+        
+        Args:
+            desensitized_value: 脱敏后的值
+            field_type: 字段类型（可选）
+        
+        Returns:
+            所有匹配的原始值列表
+        """
+        if field_type:
+            reverse_key = f"{desensitized_value}|{field_type}"
+            return self._reverse_index.get(reverse_key, [])
+        
+        results = []
+        for key, originals in self._reverse_index.items():
+            if key.startswith(f"{desensitized_value}|"):
+                results.extend(originals)
+        return results
+
+    def has_conflicts(self) -> bool:
+        """检查是否存在冲突"""
+        return len(self._conflicts) > 0
+
+    def get_conflicts(self) -> Dict[str, List[str]]:
+        """获取所有冲突"""
+        return self._conflicts.copy()
 
     def get_mapping_by_hash(self, hash_key: str) -> Optional[FieldMapping]:
         """
@@ -243,14 +306,15 @@ class MappingManager:
         ]
         
         data = {
-            'version': '2.0',
+            'version': '2.1',
             'created_at': self._created_at,
             'saved_at': datetime.now().isoformat(),
             'files': self._file_info,
             'column_mappings': self._column_mappings,
             'mappings': mappings_list,
             'errors': self._errors,
-            'warnings': self._warnings
+            'warnings': self._warnings,
+            'conflicts': self._conflicts
         }
         
         if include_stats:
@@ -261,11 +325,13 @@ class MappingManager:
         
         logger.info(f"映射文件已保存到: {output_path}")
         logger.info(f"映射数量: {len(mappings_list)}, 文件数: {len(self._file_info)}")
+        if self._conflicts:
+            logger.warning(f"警告：检测到 {len(self._conflicts)} 个冲突！")
 
     @classmethod
     def load_from_file(cls, input_path: str) -> 'MappingManager':
         """
-        从JSON文件加载映射
+        从JSON文件加载映射（支持旧版格式兼容）
         
         Args:
             input_path: 输入文件路径
@@ -282,15 +348,40 @@ class MappingManager:
         manager._column_mappings = data.get('column_mappings', {})
         manager._errors = data.get('errors', [])
         manager._warnings = data.get('warnings', [])
+        manager._conflicts = data.get('conflicts', {})
         
-        for m_data in data.get('mappings', []):
-            mapping = FieldMapping(
-                original=m_data['original'],
-                desensitized=m_data['desensitized'],
-                field_type=m_data['field_type'],
-                hash_key=m_data.get('hash_key', '')
-            )
-            manager._global_mappings[mapping.hash_key] = mapping
+        version = data.get('version', '1.0')
+        
+        if version == '1.0':
+            logger.info(f"检测到旧版映射文件格式 (version 1.0)，正在转换...")
+            if 'mappings' in data:
+                for file_name, file_mappings in data['mappings'].items():
+                    if isinstance(file_mappings, dict):
+                        for col_name, col_data in file_mappings.items():
+                            if isinstance(col_data, dict) and 'mappings' in col_data:
+                                for m_data in col_data['mappings']:
+                                    if isinstance(m_data, dict):
+                                        mapping = FieldMapping(
+                                            original=m_data.get('original', ''),
+                                            desensitized=m_data.get('desensitized', ''),
+                                            field_type=col_data.get('field_type', 'unknown'),
+                                            hash_key=m_data.get('hash_key', '')
+                                        )
+                                        manager.add_mapping(mapping)
+            logger.info(f"旧版映射文件转换完成")
+        else:
+            for m_data in data.get('mappings', []):
+                mapping = FieldMapping(
+                    original=m_data['original'],
+                    desensitized=m_data['desensitized'],
+                    field_type=m_data['field_type'],
+                    hash_key=m_data.get('hash_key', '')
+                )
+                manager._global_mappings[mapping.hash_key] = mapping
+                
+                reverse_key = f"{mapping.desensitized}|{mapping.field_type}"
+                if mapping.original not in manager._reverse_index[reverse_key]:
+                    manager._reverse_index[reverse_key].append(mapping.original)
         
         logger.info(f"从文件加载映射: {input_path}")
         logger.info(f"加载映射数量: {len(manager._global_mappings)}")
