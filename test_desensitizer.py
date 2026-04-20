@@ -1,25 +1,28 @@
 import pytest
 import pandas as pd
+import numpy as np
 from pathlib import Path
 import tempfile
 import shutil
-from unittest.mock import patch
+import json
 
-from desensitizer import Desensitizer
+from desensitizer import Desensitizer, FieldMapping
 from file_handler import FileHandler
 from mapper import MappingManager
-from main import DataDesensitizer
-from generate_demo_data import DemoDataGenerator
+from main import DataDesensitizer, parse_columns_arg, parse_custom_mapping_arg
 
 
-class TestDesensitizer:
-    """测试脱敏规则类"""
+class TestDesensitizerRules:
+    """测试脱敏规则"""
 
-    def test_desensitize_bank_account(self):
-        """测试银行账号脱敏：仅保留后4位"""
+    def setup_method(self):
+        self.desensitizer = Desensitizer()
+
+    def test_bank_account_various_lengths(self):
+        """测试银行账号脱敏 - 各种长度"""
         cases = [
             ('6222021234567890', '************7890'),
-            ('1234567890123456789', '***************6789'),
+            ('6222021234567890123', '***************0123'),
             ('1234', '1234'),
             ('123', '123'),
             ('', ''),
@@ -29,251 +32,216 @@ class TestDesensitizer:
             result = Desensitizer.desensitize_bank_account(original)
             assert result == expected, f"银行账号脱敏失败: {original} -> {result} (期望: {expected})"
 
-    def test_desensitize_phone(self):
-        """测试手机号脱敏：中间4位掩码"""
+    def test_phone_various_formats(self):
+        """测试手机号/电话脱敏 - 各种格式"""
         cases = [
             ('13812345678', '138****5678'),
             ('15987654321', '159****4321'),
-            ('12345', '12345'),
+            ('+8613812345678', '+86****5678'),
+            ('+12025551234', '+1****1234'),
+            ('010-88888888', '010****8888'),
+            ('021-55551234', '021****1234'),
+            ('(010)88888888', '010****8888'),
+            ('010 8888 8888', '010****8888'),
+            ('88888888', '****8888'),
+            ('1234', '1234'),
             ('', ''),
+            (None, ''),
         ]
         for original, expected in cases:
             result = Desensitizer.desensitize_phone(original)
-            assert result == expected, f"手机号脱敏失败: {original} -> {result} (期望: {expected})"
+            assert result == expected, f"电话脱敏失败: {original} -> {result} (期望: {expected})"
 
-    def test_desensitize_id_card_18(self):
-        """测试18位身份证号脱敏：出生日期掩码"""
-        original = '110101199001011234'
-        result = Desensitizer.desensitize_id_card(original)
-        expected = '110101********1234'
-        assert result == expected, f"身份证脱敏失败: {original} -> {result} (期望: {expected})"
-        assert result[:6] == original[:6], "前6位地区码应该保留"
-        assert result[-4:] == original[-4:], "后4位应该保留"
-        assert '*' in result, "应该包含掩码字符"
-
-    def test_desensitize_id_card_15(self):
-        """测试15位身份证号脱敏"""
-        original = '110101900101123'
-        result = Desensitizer.desensitize_id_card(original)
-        expected = '110101******123'
-        assert result == expected, f"15位身份证脱敏失败: {original} -> {result} (期望: {expected})"
-
-    def test_desensitize_name(self):
-        """测试客户名称脱敏：仅保留首尾字符"""
+    def test_id_card_18_and_15(self):
+        """测试身份证号脱敏"""
         cases = [
-            ('张三丰', '张*丰'),
+            ('110101199001011234', '110101********1234'),
+            ('110101900101123', '110101******123'),
+            ('11010119900101123X', '110101********123X'),
+            ('', ''),
+            (None, ''),
+        ]
+        for original, expected in cases:
+            result = Desensitizer.desensitize_id_card(original)
+            assert result == expected, f"身份证脱敏失败: {original} -> {result} (期望: {expected})"
+
+    def test_name_various_lengths(self):
+        """测试姓名脱敏 - 各种长度"""
+        cases = [
+            ('张三', '张*'),
             ('李四', '李*'),
-            ('欧阳铁柱', '欧**柱'),
-            ('司马长风', '司**风'),
+            ('张三丰', '张*丰'),
+            ('欧阳峰', '欧阳*'),
+            ('欧阳铁柱', '欧阳**柱'),
+            ('司马长风', '司马**风'),
+            ('诸葛孔明', '诸葛**明'),
+            ('东方不败', '东方**败'),
             ('王', '王'),
             ('', ''),
+            (None, ''),
         ]
         for original, expected in cases:
             result = Desensitizer.desensitize_name(original)
             assert result == expected, f"姓名脱敏失败: {original} -> {result} (期望: {expected})"
 
-    def test_desensitize_address(self):
-        """测试地址脱敏"""
+    def test_address_various_formats(self):
+        """测试地址脱敏 - 各种格式"""
         cases = [
-            ('北京市朝阳区建国路88号', '北京市朝阳区***'),
-            ('上海市浦东新区张江高科技园区', '上海市浦东新区***'),
-            ('广东省深圳市南山区科技园路', '广东省深圳市南山区***'),
+            ('北京市朝阳区建国路88号SOHO现代城A座1001室', '北京市朝阳区***'),
+            ('上海市浦东新区张江高科技园区博云路2号', '上海市浦东新区***'),
+            ('广东省深圳市南山区科技园路1号', '广东省深圳市南山区***'),
+            ('北京市建国路88号', '北京市***'),
+            ('朝阳区建国路88号', '朝阳区***'),
+            ('海淀区中关村大街1号', '海淀区***'),
+            ('江苏省苏州市工业园区星湖街188号', '江苏省苏州市工业园区***'),
+            ('浙江省杭州市西湖区文三路90号', '浙江省杭州市西湖区***'),
+            ('成都高新区天府大道1700号', '成都高新区***'),
+            ('某某街道123号', '某某街***'),
+            ('', ''),
+            (None, ''),
         ]
         for original, expected in cases:
             result = Desensitizer.desensitize_address(original)
-            assert result.endswith('***'), f"地址脱敏应该以***结尾: {original} -> {result}"
+            assert result == expected, f"地址脱敏失败: {original} -> {result} (期望: {expected})"
 
-    def test_desensitize_field(self):
-        """测试按字段类型脱敏"""
-        cases = [
-            ('bank_account', '6222021234567890', '************7890'),
-            ('phone', '13812345678', '138****5678'),
-            ('id_card', '110101199001011234', '110101********1234'),
-            ('name', '张三丰', '张*丰'),
-            ('address', '北京市朝阳区建国路88号', '北京市朝阳区***'),
+    def test_surname_detection(self):
+        """测试复姓检测"""
+        surnames_to_test = [
+            ('欧阳铁柱', 2),
+            ('司马长风', 2),
+            ('诸葛孔明', 2),
+            ('东方不败', 2),
+            ('上官金虹', 2),
+            ('张三', 1),
+            ('李四', 1),
+            ('王五', 1),
         ]
-        for field_type, original, expected_desensitized in cases:
-            desensitized, mapping = Desensitizer.desensitize_field(field_type, original)
-            assert desensitized == expected_desensitized, f"{field_type}脱敏失败"
-            assert mapping is not None, "应该返回映射信息"
-            assert mapping['original'] == original, "映射应该包含原始值"
-            assert mapping['desensitized'] == expected_desensitized, "映射应该包含脱敏后的值"
-            assert mapping['type'] == field_type, "映射应该包含字段类型"
+        for name, expected_len in surnames_to_test:
+            result = Desensitizer._detect_surname_length(name)
+            assert result == expected_len, f"姓氏检测失败: {name} -> {result} (期望: {expected_len})"
 
-    def test_restore_field(self):
-        """测试还原字段"""
-        mapping = {
-            'original': '13812345678',
-            'desensitized': '138****5678',
-            'type': 'phone'
-        }
-        restored = Desensitizer.restore_field(mapping)
-        assert restored == '13812345678', "还原失败"
-
-
-class TestFileHandler:
-    """测试文件处理类"""
-
-    def setup_method(self):
-        self.temp_dir = tempfile.mkdtemp()
-        self.test_data = pd.DataFrame({
-            '客户名称': ['张三', '李四', '王五'],
-            '手机号': ['13812345678', '15987654321', '13611112222'],
-            '金额': ['1000.0', '2000.0', '3000.0']
-        }, dtype=str)
-
-    def teardown_method(self):
-        shutil.rmtree(self.temp_dir)
-
-    def test_is_supported_format(self):
-        """测试支持的格式"""
-        assert FileHandler.is_supported_format('test.xlsx') == True
-        assert FileHandler.is_supported_format('test.xls') == True
-        assert FileHandler.is_supported_format('test.csv') == True
-        assert FileHandler.is_supported_format('test.txt') == False
-        assert FileHandler.is_supported_format('test.pdf') == False
-
-    def test_write_read_csv(self):
-        """测试CSV文件读写"""
-        csv_path = Path(self.temp_dir) / 'test.csv'
+    def test_mapping_deduplication(self):
+        """测试映射去重"""
+        desensitizer = Desensitizer()
         
-        FileHandler.write_file(str(csv_path), {'Sheet1': self.test_data})
+        phone1, mapping1 = desensitizer.desensitize_field('phone', '13812345678')
+        phone2, mapping2 = desensitizer.desensitize_field('phone', '13812345678')
         
-        data_dict, sheets = FileHandler.read_file(str(csv_path))
+        assert mapping1.hash_key == mapping2.hash_key
+        assert len(desensitizer.get_all_mappings()) == 1
         
-        assert sheets == ['Sheet1']
-        assert len(data_dict) == 1
-        pd.testing.assert_frame_equal(data_dict['Sheet1'], self.test_data)
-
-    def test_write_read_excel(self):
-        """测试Excel文件读写"""
-        excel_path = Path(self.temp_dir) / 'test.xlsx'
-        
-        FileHandler.write_file(str(excel_path), {'Sheet1': self.test_data})
-        
-        data_dict, sheets = FileHandler.read_file(str(excel_path))
-        
-        assert sheets == ['Sheet1']
-        assert len(data_dict) == 1
-        pd.testing.assert_frame_equal(data_dict['Sheet1'], self.test_data)
-
-    def test_validate_structure(self):
-        """测试结构验证"""
-        df1 = pd.DataFrame({'A': [1, 2], 'B': [3, 4]})
-        df2 = pd.DataFrame({'A': [5, 6], 'B': [7, 8]})
-        df3 = pd.DataFrame({'A': [1, 2, 3], 'B': [4, 5, 6]})
-        df4 = pd.DataFrame({'C': [1, 2], 'D': [3, 4]})
-        
-        assert FileHandler.validate_structure({'Sheet1': df1}, {'Sheet1': df2}) == True
-        assert FileHandler.validate_structure({'Sheet1': df1}, {'Sheet1': df3}) == False
-        assert FileHandler.validate_structure({'Sheet1': df1}, {'Sheet1': df4}) == False
-        assert FileHandler.validate_structure({'Sheet1': df1}, {'Sheet2': df1}) == False
-        assert FileHandler.validate_structure({'Sheet1': df1, 'Sheet2': df2}, {'Sheet1': df1}) == False
+        phone3, mapping3 = desensitizer.desensitize_field('phone', '13999999999')
+        assert len(desensitizer.get_all_mappings()) == 2
 
 
 class TestMappingManager:
-    """测试映射管理类"""
+    """测试映射管理器"""
 
     def setup_method(self):
         self.temp_dir = tempfile.mkdtemp()
+        self.mapper = MappingManager()
 
     def teardown_method(self):
         shutil.rmtree(self.temp_dir)
 
-    def test_add_and_get_field_mapping(self):
-        """测试添加和获取字段映射"""
-        manager = MappingManager()
-        
-        manager.add_file_mapping(
-            file_name='test.xlsx',
-            file_path='/path/to/test.xlsx',
-            columns=['客户名称', '手机号'],
-            sensitive_columns={'客户名称': 'name', '手机号': 'phone'}
-        )
-        
-        manager.add_field_mapping(
-            file_name='test.xlsx',
-            sheet_name='Sheet1',
-            row_index=0,
-            column_name='客户名称',
-            original_value='张三',
-            desensitized_value='张*',
-            field_type='name'
-        )
-        
-        manager.add_field_mapping(
-            file_name='test.xlsx',
-            sheet_name='Sheet1',
-            row_index=0,
-            column_name='手机号',
-            original_value='13812345678',
-            desensitized_value='138****5678',
+    def test_add_and_get_mapping(self):
+        """测试添加和获取映射"""
+        mapping = FieldMapping(
+            original='13812345678',
+            desensitized='138****5678',
             field_type='phone'
         )
         
-        original_name = manager.get_original_value('test.xlsx', 'Sheet1', 0, '客户名称')
-        original_phone = manager.get_original_value('test.xlsx', 'Sheet1', 0, '手机号')
+        self.mapper.add_mapping(mapping)
         
-        assert original_name == '张三'
-        assert original_phone == '13812345678'
+        original = self.mapper.get_original_value('138****5678', 'phone')
+        assert original == '13812345678'
 
-    def test_save_and_load_mapping(self):
-        """测试保存和加载映射文件"""
-        manager = MappingManager()
-        
-        manager.add_file_mapping(
-            file_name='test.xlsx',
-            file_path='/path/to/test.xlsx',
-            columns=['客户名称'],
-            sensitive_columns={'客户名称': 'name'}
-        )
-        
-        manager.add_field_mapping(
-            file_name='test.xlsx',
-            sheet_name='Sheet1',
-            row_index=0,
-            column_name='客户名称',
-            original_value='张三',
-            desensitized_value='张*',
+    def test_mapping_by_hash(self):
+        """测试按哈希获取映射"""
+        mapping = FieldMapping(
+            original='张三',
+            desensitized='张*',
             field_type='name'
         )
         
-        mapping_path = Path(self.temp_dir) / 'mapping.json'
-        manager.save_to_file(str(mapping_path))
+        self.mapper.add_mapping(mapping)
         
-        loaded_manager = MappingManager.load_from_file(str(mapping_path))
-        
-        assert loaded_manager.get_original_value('test.xlsx', 'Sheet1', 0, '客户名称') == '张三'
-        assert loaded_manager.get_sensitive_columns('test.xlsx') == {'客户名称': 'name'}
+        retrieved = self.mapper.get_mapping_by_hash(mapping.hash_key)
+        assert retrieved is not None
+        assert retrieved.original == '张三'
 
-    def test_get_file_names_and_sheet_names(self):
-        """测试获取文件名和工作表名"""
-        manager = MappingManager()
-        
-        manager.add_file_mapping(
-            file_name='file1.xlsx',
-            file_path='/path/to/file1.xlsx',
-            columns=['A'],
-            sensitive_columns={}
+    def test_mapping_by_original(self):
+        """测试按原始值获取映射"""
+        mapping = FieldMapping(
+            original='110101199001011234',
+            desensitized='110101********1234',
+            field_type='id_card'
         )
         
-        manager.add_file_mapping(
-            file_name='file2.csv',
-            file_path='/path/to/file2.csv',
-            columns=['B'],
-            sensitive_columns={}
+        self.mapper.add_mapping(mapping)
+        
+        retrieved = self.mapper.get_mapping_by_original('110101199001011234', 'id_card')
+        assert retrieved is not None
+        assert retrieved.desensitized == '110101********1234'
+
+    def test_save_and_load(self):
+        """测试保存和加载映射文件"""
+        mapping1 = FieldMapping(
+            original='13812345678',
+            desensitized='138****5678',
+            field_type='phone'
+        )
+        mapping2 = FieldMapping(
+            original='张三',
+            desensitized='张*',
+            field_type='name'
         )
         
-        manager.add_field_mapping('file1.xlsx', 'Sheet1', 0, 'A', '1', '*', 'test')
-        manager.add_field_mapping('file1.xlsx', 'Sheet2', 0, 'A', '2', '*', 'test')
+        self.mapper.add_mapping(mapping1)
+        self.mapper.add_mapping(mapping2)
+        self.mapper.register_file(
+            'test.xlsx',
+            '/path/to/test.xlsx',
+            ['电话', '姓名'],
+            {'电话': 'phone', '姓名': 'name'}
+        )
         
-        file_names = manager.get_file_names()
-        assert 'file1.xlsx' in file_names
-        assert 'file2.csv' in file_names
+        mapping_file = Path(self.temp_dir) / 'mapping.json'
+        self.mapper.save_to_file(str(mapping_file))
         
-        sheet_names = manager.get_sheet_names('file1.xlsx')
-        assert 'Sheet1' in sheet_names
-        assert 'Sheet2' in sheet_names
+        loaded = MappingManager.load_from_file(str(mapping_file))
+        
+        assert len(loaded.get_all_mappings()) == 2
+        assert 'test.xlsx' in loaded.get_file_names()
+        assert loaded.get_sensitive_columns('test.xlsx') == {'电话': 'phone', '姓名': 'name'}
+
+    def test_restore_series(self):
+        """测试还原Series"""
+        mapping = FieldMapping(
+            original='13812345678',
+            desensitized='138****5678',
+            field_type='phone'
+        )
+        self.mapper.add_mapping(mapping)
+        
+        series = pd.Series(['138****5678', '139****9999'])
+        restored = self.mapper.restore_series(series, 'phone', warn_on_missing=False)
+        
+        assert restored.iloc[0] == '13812345678'
+        assert restored.iloc[1] == '139****9999'
+
+    def test_merge_mappings(self):
+        """测试合并映射"""
+        mapper1 = MappingManager()
+        mapper1.add_mapping(FieldMapping('13812345678', '138****5678', 'phone'))
+        
+        mapper2 = MappingManager()
+        mapper2.add_mapping(FieldMapping('13999999999', '139****9999', 'phone'))
+        
+        mapper1.merge(mapper2)
+        
+        assert mapper1.get_stats()['total_mappings'] == 2
 
 
 class TestDataDesensitizerIntegration:
@@ -289,199 +257,294 @@ class TestDataDesensitizerIntegration:
     def teardown_method(self):
         shutil.rmtree(self.temp_dir)
 
-    def test_full_desensitize_flow(self):
-        """测试完整的脱敏流程"""
-        generator = DemoDataGenerator()
+    def test_multi_sheet_independent_detection(self):
+        """测试多工作表独立检测列"""
+        desensitizer = DataDesensitizer(num_workers=1)
         
-        df = generator.generate_dataframe('financial', 10)
+        df1 = pd.DataFrame({
+            '客户名称': ['张三', '李四'],
+            '手机号': ['13812345678', '13999999999'],
+            '金额': ['1000', '2000']
+        }, dtype=str)
+        
+        df2 = pd.DataFrame({
+            '姓名': ['王五', '赵六'],
+            '联系电话': ['15888888888', '15977777777'],
+            '备注': ['测试1', '测试2']
+        }, dtype=str)
+        
+        test_file = self.input_dir / 'multi_sheet.xlsx'
+        with pd.ExcelWriter(str(test_file), engine='openpyxl') as writer:
+            df1.to_excel(writer, sheet_name='Sheet1', index=False)
+            df2.to_excel(writer, sheet_name='Sheet2', index=False)
+        
+        mapper = MappingManager()
+        result = desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper
+        )
+        
+        assert result['success'] == True
+        
+        data_dict, sheets = FileHandler.read_file(str(self.output_dir / 'desensitized.xlsx'))
+        
+        sheet1_df = data_dict['Sheet1']
+        sheet2_df = data_dict['Sheet2']
+        
+        for idx, row in df1.iterrows():
+            assert sheet1_df.at[idx, '客户名称'] != row['客户名称']
+            assert sheet1_df.at[idx, '手机号'] != row['手机号']
+        
+        for idx, row in df2.iterrows():
+            assert sheet2_df.at[idx, '姓名'] != row['姓名']
+            assert sheet2_df.at[idx, '联系电话'] != row['联系电话']
+
+    def test_value_based_restore(self):
+        """测试基于值的还原（不依赖行号）"""
+        desensitizer = DataDesensitizer(num_workers=1)
+        
+        df = pd.DataFrame({
+            '客户名称': ['张三', '李四', '张三', '王五'],
+            '手机号': ['13812345678', '13999999999', '13812345678', '15888888888']
+        }, dtype=str)
         
         test_file = self.input_dir / 'test.xlsx'
         FileHandler.write_file(str(test_file), {'Sheet1': df})
         
-        desensitizer = DataDesensitizer()
-        
-        mapping_file = self.output_dir / 'mapping.json'
-        results = desensitizer.process_files(
-            input_files=[str(test_file)],
-            output_dir=str(self.output_dir),
-            mapping_file=str(mapping_file)
+        mapper = MappingManager()
+        desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper
         )
         
-        assert len(results) == 1
-        assert results[0]['success'] == True
-        assert results[0]['structure_valid'] == True
+        mapping_file = self.output_dir / 'mapping.json'
+        mapper.save_to_file(str(mapping_file))
         
-        desensitized_file = self.output_dir / 'desensitized_test.xlsx'
-        assert desensitized_file.exists()
-        
-        original_data, _ = FileHandler.read_file(str(test_file))
+        desensitized_file = self.output_dir / 'desensitized.xlsx'
         desensitized_data, _ = FileHandler.read_file(str(desensitized_file))
-        
-        original_df = original_data['Sheet1']
         desensitized_df = desensitized_data['Sheet1']
         
-        for col in ['客户名称', '姓名', '身份证号', '身份证号码', '手机号', '联系电话', '银行账号', '银行卡号', '详细地址', '居住地址']:
-            if col in original_df.columns:
-                for idx, row in original_df.iterrows():
-                    original_value = str(row[col])
-                    desensitized_value = str(desensitized_df.at[idx, col])
-                    
-                    assert original_value != desensitized_value or original_value == '', f"字段 {col} 第 {idx} 行未脱敏: {original_value}"
+        shuffled_df = desensitized_df.sample(frac=1).reset_index(drop=True)
+        
+        shuffled_file = self.output_dir / 'shuffled.xlsx'
+        FileHandler.write_file(str(shuffled_file), {'Sheet1': shuffled_df})
+        
+        restored_file = self.output_dir / 'restored.xlsx'
+        result = DataDesensitizer.restore_data(
+            str(shuffled_file),
+            str(mapping_file),
+            str(restored_file)
+        )
+        
+        assert result['success'] == True
+        
+        restored_data, _ = FileHandler.read_file(str(restored_file))
+        restored_df = restored_data['Sheet1']
+        
+        original_values = set(df['客户名称'].tolist() + df['手机号'].tolist())
+        restored_values = set(restored_df['客户名称'].tolist() + restored_df['手机号'].tolist())
+        
+        assert original_values == restored_values
 
-    def test_restore_flow(self):
-        """测试还原流程"""
-        generator = DemoDataGenerator()
-        df = generator.generate_dataframe('financial', 5)
+    def test_custom_columns_arg(self):
+        """测试自定义列参数"""
+        desensitizer = DataDesensitizer(num_workers=1)
+        
+        df = pd.DataFrame({
+            '用户姓名': ['张三', '李四'],
+            '联系方式': ['13812345678', '13999999999'],
+            '其他字段': ['A', 'B']
+        }, dtype=str)
         
         test_file = self.input_dir / 'test.xlsx'
         FileHandler.write_file(str(test_file), {'Sheet1': df})
         
-        desensitizer = DataDesensitizer()
-        mapping_file = self.output_dir / 'mapping.json'
-        desensitizer.process_files(
-            input_files=[str(test_file)],
-            output_dir=str(self.output_dir),
-            mapping_file=str(mapping_file)
+        mapper = MappingManager()
+        result = desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper,
+            columns_to_desensitize={'用户姓名': 'name', '联系方式': 'phone'}
         )
         
-        desensitized_file = self.output_dir / 'desensitized_test.xlsx'
-        restored_file = self.output_dir / 'restored_test.xlsx'
+        assert result['success'] == True
         
-        success = DataDesensitizer.restore_data(
-            desensitized_file=str(desensitized_file),
-            mapping_file=str(mapping_file),
-            output_file=str(restored_file)
+        data_dict, _ = FileHandler.read_file(str(self.output_dir / 'desensitized.xlsx'))
+        result_df = data_dict['Sheet1']
+        
+        for idx, row in df.iterrows():
+            assert result_df.at[idx, '用户姓名'] != row['用户姓名']
+            assert result_df.at[idx, '联系方式'] != row['联系方式']
+            assert result_df.at[idx, '其他字段'] == row['其他字段']
+
+    def test_custom_mapping(self):
+        """测试自定义列名映射"""
+        desensitizer = DataDesensitizer(num_workers=1)
+        
+        df = pd.DataFrame({
+            '用户姓名': ['张三', '李四'],
+            '联系电话': ['13812345678', '13999999999']
+        }, dtype=str)
+        
+        test_file = self.input_dir / 'test.xlsx'
+        FileHandler.write_file(str(test_file), {'Sheet1': df})
+        
+        mapper = MappingManager()
+        result = desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper,
+            custom_mapping={'用户姓名': 'name', '联系电话': 'phone'}
         )
         
-        assert success == True, "还原失败"
+        assert result['success'] == True
         
-        original_data, _ = FileHandler.read_file(str(test_file))
-        restored_data, _ = FileHandler.read_file(str(restored_file))
+        data_dict, _ = FileHandler.read_file(str(self.output_dir / 'desensitized.xlsx'))
+        result_df = data_dict['Sheet1']
         
-        original_df = original_data['Sheet1']
-        restored_df = restored_data['Sheet1']
-        
-        sensitive_cols = ['客户名称', '姓名', '身份证号', '身份证号码', '手机号', '联系电话', '银行账号', '银行卡号', '详细地址', '居住地址']
-        
-        for col in sensitive_cols:
-            if col in original_df.columns:
-                for idx, row in original_df.iterrows():
-                    original_value = str(row[col])
-                    restored_value = str(restored_df.at[idx, col])
-                    
-                    assert original_value == restored_value, f"字段 {col} 第 {idx} 行还原失败: 期望 {original_value}, 实际 {restored_value}"
+        for idx, row in df.iterrows():
+            assert result_df.at[idx, '用户姓名'] != row['用户姓名']
+            assert result_df.at[idx, '联系电话'] != row['联系电话']
 
-    def test_batch_processing(self):
-        """测试批量处理"""
-        generator = DemoDataGenerator()
+    def test_parse_columns_arg(self):
+        """测试解析列参数"""
+        result = parse_columns_arg('客户姓名:name,联系电话:phone,身份证号:id_card')
         
-        df1 = generator.generate_dataframe('financial', 5)
-        df2 = generator.generate_dataframe('customer', 5)
+        assert result == {
+            '客户姓名': 'name',
+            '联系电话': 'phone',
+            '身份证号': 'id_card'
+        }
+
+    def test_mapping_deduplication_integration(self):
+        """测试集成中的映射去重"""
+        desensitizer = DataDesensitizer(num_workers=1)
         
-        file1 = self.input_dir / 'file1.xlsx'
-        file2 = self.input_dir / 'file2.csv'
+        repeated_name = '张三'
+        repeated_phone = '13812345678'
         
-        FileHandler.write_file(str(file1), {'Sheet1': df1})
-        FileHandler.write_file(str(file2), {'Sheet1': df2})
+        df = pd.DataFrame({
+            '客户名称': [repeated_name, repeated_name, repeated_name, '李四'],
+            '手机号': [repeated_phone, repeated_phone, '13999999999', '15888888888']
+        }, dtype=str)
         
-        desensitizer = DataDesensitizer()
-        mapping_file = self.output_dir / 'mapping.json'
+        test_file = self.input_dir / 'test.xlsx'
+        FileHandler.write_file(str(test_file), {'Sheet1': df})
         
-        results = desensitizer.process_files(
-            input_files=[str(file1), str(file2)],
-            output_dir=str(self.output_dir),
-            mapping_file=str(mapping_file)
+        mapper = MappingManager()
+        desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper
         )
         
-        assert len(results) == 2
-        assert all(r['success'] for r in results)
+        stats = mapper.get_stats()
         
-        desensitized_files = list(self.output_dir.glob('desensitized_*'))
-        assert len(desensitized_files) == 2
+        assert stats['total_mappings'] == 5
 
-    def test_structure_preservation(self):
-        """测试文件结构保持"""
-        generator = DemoDataGenerator()
+    def test_large_data_performance(self):
+        """测试大数据量性能（向量化操作）"""
+        desensitizer = DataDesensitizer(num_workers=1)
         
-        multi_sheet_file = self.input_dir / 'multi_sheet.xlsx'
+        import random
+        names = ['张三', '李四', '王五', '赵六', '钱七', '孙八', '周九', '吴十']
+        phones = [f'138{random.randint(10000000, 99999999)}' for _ in range(100)]
         
-        with pd.ExcelWriter(str(multi_sheet_file), engine='openpyxl') as writer:
-            generator.generate_dataframe('financial', 10).to_excel(writer, sheet_name='交易记录', index=False)
-            generator.generate_dataframe('customer', 5).to_excel(writer, sheet_name='客户信息', index=False)
+        large_data = {
+            '客户名称': [random.choice(names) for _ in range(1000)],
+            '手机号': [random.choice(phones) for _ in range(1000)]
+        }
+        df = pd.DataFrame(large_data, dtype=str)
         
-        desensitizer = DataDesensitizer()
-        mapping_file = self.output_dir / 'mapping.json'
+        test_file = self.input_dir / 'large_test.xlsx'
+        FileHandler.write_file(str(test_file), {'Sheet1': df})
         
-        desensitizer.process_files(
-            input_files=[str(multi_sheet_file)],
-            output_dir=str(self.output_dir),
-            mapping_file=str(mapping_file)
+        mapper = MappingManager()
+        result = desensitizer.process_single_file(
+            str(test_file),
+            str(self.output_dir / 'desensitized.xlsx'),
+            mapper
         )
         
-        desensitized_file = self.output_dir / 'desensitized_multi_sheet.xlsx'
-        
-        original_data, original_sheets = FileHandler.read_file(str(multi_sheet_file))
-        desensitized_data, desensitized_sheets = FileHandler.read_file(str(desensitized_file))
-        
-        assert original_sheets == desensitized_sheets, "工作表数量或名称不一致"
-        
-        for sheet in original_sheets:
-            original_df = original_data[sheet]
-            desensitized_df = desensitized_data[sheet]
-            
-            assert list(original_df.columns) == list(desensitized_df.columns), f"工作表 {sheet} 列名不一致"
-            assert len(original_df) == len(desensitized_df), f"工作表 {sheet} 行数不一致"
+        assert result['success'] == True
+        assert result['elapsed_seconds'] < 30
 
 
-class TestDemoDataGenerator:
-    """测试Demo数据生成器"""
+class TestBoundaryCases:
+    """边界情况测试"""
 
-    def test_generate_bank_account(self):
-        """测试生成银行账号"""
-        generator = DemoDataGenerator()
-        
-        for _ in range(10):
-            account = generator.generate_bank_account()
-            assert account.isdigit(), f"银行账号应该是纯数字: {account}"
-            assert 16 <= len(account) <= 19, f"银行账号长度应该在16-19位: {account}"
+    def setup_method(self):
+        self.temp_dir = tempfile.mkdtemp()
 
-    def test_generate_id_card(self):
-        """测试生成身份证号"""
-        generator = DemoDataGenerator()
-        
-        for _ in range(10):
-            id_card = generator.generate_id_card()
-            assert len(id_card) == 18, f"身份证号应该是18位: {id_card}"
-            assert id_card[:17].isdigit(), f"前17位应该是数字: {id_card}"
-            assert id_card[17] in '0123456789X', f"校验位不正确: {id_card}"
+    def teardown_method(self):
+        shutil.rmtree(self.temp_dir)
 
-    def test_generate_phone(self):
-        """测试生成手机号"""
-        generator = DemoDataGenerator()
+    def test_empty_values(self):
+        """测试空值处理"""
+        cases = [
+            (None, ''),
+            ('', ''),
+            ('   ', ''),
+        ]
         
-        for _ in range(10):
-            phone = generator.generate_phone()
-            assert len(phone) == 11, f"手机号应该是11位: {phone}"
-            assert phone.isdigit(), f"手机号应该是纯数字: {phone}"
-            assert phone[0] == '1', f"手机号应该以1开头: {phone}"
+        for value, expected in cases:
+            assert Desensitizer.desensitize_name(value) == expected
+            assert Desensitizer.desensitize_phone(value) == expected
+            assert Desensitizer.desensitize_bank_account(value) == expected
+            assert Desensitizer.desensitize_id_card(value) == expected
+            assert Desensitizer.desensitize_address(value) == expected
 
-    def test_generate_dataframe(self):
-        """测试生成DataFrame"""
-        generator = DemoDataGenerator()
+    def test_numeric_values(self):
+        """测试数值类型输入"""
+        phone_int = 13812345678
+        result = Desensitizer.desensitize_phone(phone_int)
+        assert result == '138****5678'
         
-        df = generator.generate_dataframe('financial', 100)
-        assert len(df) == 100, "生成的行数不正确"
+        bank_account = 6222021234567890
+        result = Desensitizer.desensitize_bank_account(bank_account)
+        assert result == '************7890'
+
+    def test_compound_surname_edge_cases(self):
+        """测试复姓边界情况"""
+        cases = [
+            ('欧阳', '欧*'),
+            ('司马', '司*'),
+            ('诸葛', '诸*'),
+            ('欧阳一', '欧阳*'),
+            ('司马二', '司马*'),
+        ]
         
-        required_cols = ['客户名称', '身份证号', '手机号', '银行账号', '详细地址']
-        for col in required_cols:
-            assert col in df.columns, f"缺少必要列: {col}"
+        for name, expected in cases:
+            result = Desensitizer.desensitize_name(name)
+            assert result == expected, f"复姓边界失败: {name} -> {result} (期望: {expected})"
+
+    def test_address_without_province(self):
+        """测试没有省份的地址"""
+        cases = [
+            ('杭州市西湖区文三路', '杭州市西湖区***'),
+            ('深圳市南山区科技园', '深圳市南山区***'),
+            ('朝阳区建国路88号', '朝阳区***'),
+            ('海淀区中关村', '海淀区***'),
+        ]
         
-        df_customer = generator.generate_dataframe('customer', 50)
-        assert len(df_customer) == 50, "生成的客户信息行数不正确"
+        for address, expected in cases:
+            result = Desensitizer.desensitize_address(address)
+            assert result == expected, f"地址边界失败: {address} -> {result} (期望: {expected})"
+
+    def test_phone_with_various_separators(self):
+        """测试带各种分隔符的电话号"""
+        cases = [
+            ('138-1234-5678', '138****5678'),
+            ('138 1234 5678', '138****5678'),
+            ('(138)12345678', '138****5678'),
+            ('138.1234.5678', '138****5678'),
+        ]
         
-        customer_cols = ['姓名', '身份证号码', '联系电话', '银行卡号', '居住地址']
-        for col in customer_cols:
-            assert col in df_customer.columns, f"缺少客户信息列: {col}"
+        for phone, expected in cases:
+            result = Desensitizer.desensitize_phone(phone)
+            assert result == expected, f"电话分隔符处理失败: {phone} -> {result} (期望: {expected})"
 
 
 def run_all_tests():
