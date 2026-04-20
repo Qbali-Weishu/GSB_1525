@@ -8,11 +8,6 @@ import logging
 
 from desensitizer import FieldMapping, Desensitizer
 
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 
@@ -377,14 +372,15 @@ class MappingManager:
                     field_type=m_data['field_type'],
                     hash_key=m_data.get('hash_key', '')
                 )
-                manager._global_mappings[mapping.hash_key] = mapping
-                
-                reverse_key = f"{mapping.desensitized}|{mapping.field_type}"
-                if mapping.original not in manager._reverse_index[reverse_key]:
-                    manager._reverse_index[reverse_key].append(mapping.original)
+                manager.add_mapping(mapping)
+        
+        if 'conflicts' in data and data['conflicts']:
+            manager._conflicts = data['conflicts'].copy()
         
         logger.info(f"从文件加载映射: {input_path}")
         logger.info(f"加载映射数量: {len(manager._global_mappings)}")
+        if manager.has_conflicts():
+            logger.warning(f"警告：检测到 {len(manager._conflicts)} 个冲突！")
         
         return manager
 

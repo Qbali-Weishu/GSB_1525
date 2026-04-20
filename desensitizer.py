@@ -93,12 +93,13 @@ class Desensitizer:
     @classmethod
     def desensitize_phone(cls, phone: Any) -> str:
         """
-        手机号/电话脱敏：智能识别多种格式
+        手机号/电话脱敏：统一规则
         规则：
+        - 中国手机号（带+86前缀）：保留国家码，掩码中间，保留后4位
+        - 其他国际号码（带+）：优先尝试1位国家码，然后2位
         - 11位中国大陆手机号：中间4位掩码 (138****5678)
-        - 带+号的国际号码：保留国家码，中间掩码
-        - 带区号的座机号：中间4位掩码
-        - 带分隔符的号码：先移除分隔符再处理
+        - 带区号座机号（以0开头，长度>=10）：保留区号，掩码中间，保留后4位
+        - 其他号码：长度>=4时掩码，只保留后4位；长度<4时全掩码
         """
         if cls._is_null_or_empty(phone):
             return ''
@@ -111,45 +112,40 @@ class Desensitizer:
             return phone_str
         
         if cleaned_phone.startswith('+'):
-            if len(cleaned_phone) > 4:
-                country_code_2 = cleaned_phone[1:3]
-                remaining_2 = cleaned_phone[3:]
-                
-                if len(remaining_2) == 11 and remaining_2[0] == '1':
-                    return f'+{country_code_2}****' + remaining_2[-4:]
+            cn_match = re.match(r'^\+86(1\d{10})$', cleaned_phone)
+            if cn_match:
+                phone_number = cn_match.group(1)
+                return f'+86****' + phone_number[-4:]
             
-            if len(cleaned_phone) > 2:
-                country_code_1 = cleaned_phone[1:2]
-                remaining_1 = cleaned_phone[2:]
-                
-                if len(remaining_1) >= 8:
-                    return f'+{country_code_1}****' + remaining_1[-4:]
+            for code_len in [1, 2, 3]:
+                if len(cleaned_phone) > code_len + 1:
+                    country_code = cleaned_phone[1:1+code_len]
+                    remaining = cleaned_phone[1+code_len:]
+                    if len(remaining) >= 4:
+                        return f'+{country_code}****' + remaining[-4:]
             
             country_code_match = re.match(r'^\+(\d{1,3})', cleaned_phone)
             if country_code_match:
                 country_code = country_code_match.group(1)
                 remaining = cleaned_phone[len(country_code) + 1:]
-                
-                if len(remaining) >= 8:
+                if len(remaining) >= 4:
                     return f'+{country_code}****' + remaining[-4:]
-                elif len(remaining) >= 4:
-                    return f'+{country_code}*' * (len(remaining) - 4) + remaining[-4:]
+            
             return phone_str
         
         if len(cleaned_phone) == 11 and cleaned_phone[0] == '1':
             return cleaned_phone[:3] + '****' + cleaned_phone[7:]
         
-        if len(cleaned_phone) >= 8:
-            if cleaned_phone.startswith('0') and len(cleaned_phone) >= 10:
-                area_code_len = 3 if cleaned_phone[1] in '12' else 4
-                area_code = cleaned_phone[:area_code_len]
-                local_num = cleaned_phone[area_code_len:]
-                if len(local_num) >= 8:
-                    return area_code + '****' + local_num[-4:]
-            return cleaned_phone[:len(cleaned_phone) - 8] + '****' + cleaned_phone[-4:]
+        if len(cleaned_phone) >= 10 and cleaned_phone.startswith('0'):
+            area_code_len = 3 if cleaned_phone[1] in '12' else 4
+            area_code = cleaned_phone[:area_code_len]
+            return area_code + '****' + cleaned_phone[-4:]
         
         if len(cleaned_phone) >= 4:
             return '*' * (len(cleaned_phone) - 4) + cleaned_phone[-4:]
+        
+        if len(cleaned_phone) >= 1:
+            return '*' * len(cleaned_phone)
         
         return phone_str
 
@@ -222,6 +218,8 @@ class Desensitizer:
             return surname + middle_mask + last_char
         
         if len(name_str) == 2:
+            if surname_len == 2:
+                return name_str + '*'
             return name_str[0] + '*'
         
         if len(name_str) == 3:
@@ -244,6 +242,7 @@ class Desensitizer:
         - 匹配省/市/区/县行政区划级别
         - 不匹配"园区"、"小区"等非行政区划词中的"区"
         - 遇到"路、街、巷、号、楼、室、园、村、镇"等详细地址标志时停止
+        - 保留道路名称（如"南京路"）而不是截断
         """
         address = address.strip()
         
@@ -290,16 +289,12 @@ class Desensitizer:
                     if suffix and not re.match(r'^[区市县镇街道]', suffix):
                         return prefix, suffix
         
-        stop_patterns = [
-            r'^(.*?(?:街道|乡镇|路|街|巷|号|楼|室|园|村|镇|乡))',
-        ]
-        for pattern in stop_patterns:
-            match = re.match(pattern, address)
-            if match:
-                prefix = match.group(1)
-                suffix = address[len(prefix):]
-                if prefix and suffix:
-                    return prefix, suffix
+        road_match = re.match(r'^(.+?(?:街道|乡镇|路|街|巷|大道|胡同|弄))', address)
+        if road_match:
+            road_part = road_match.group(1)
+            suffix = address[len(road_part):]
+            if suffix:
+                return road_part, suffix
         
         return address[:4] if len(address) > 4 else address, address[4:] if len(address) > 4 else ''
 
